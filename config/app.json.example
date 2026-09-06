@@ -1,0 +1,4 @@
+{
+  "appId": "<your GitHub App id, e.g. 1234567>",
+  "privateKeyPath": "~/.claude/secrets/<your-app>.pem"
+}

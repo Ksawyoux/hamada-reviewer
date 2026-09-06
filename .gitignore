@@ -1,0 +1,22 @@
+# Credentials. The GitHub App private key must never enter this repository.
+*.pem
+*.p8
+*.key
+secrets/
+config/app.json
+
+# Runtime state written by the watcher.
+state/
+handled-mentions
+tokens/
+lock/
+
+# Logs.
+*.log
+logs/
+
+# Generated launchd job (built from launchd/*.plist.template by install.sh).
+launchd/*.plist
+
+# macOS.
+.DS_Store
