@@ -91,4 +91,44 @@ assert.doesNotMatch(reviewPr, /body = body\.split\(`\{\{\$\{key\}\}\}`\)/,
 assert.match(reviewPr, /body\.replace\(\/\\\{\\\{\(\\w\+\)\\\}\\\}\/g/,
   'prompt substitution must be a single regex pass');
 
+// --- a vendor outage must not take the whole review down --------------------------
+assert.match(reviewPr, /runStage\(\{/,
+  'stages must run through runStage so a failed implementer can fall back');
+assert.match(reviewPr, /debateActual/,
+  'the implementer that actually ran the debate must be tracked');
+assert.match(reviewPr, /session: resumable/,
+  'the final say must resume only a thread its own implementer owns');
+assert.match(reviewPr, /debateThread\.implementer === who\.debateActual\.implementer/,
+  'the thread id must be checked against the implementer that will receive it');
+assert.doesNotMatch(reviewPr, /debateRun\.threadId \|\| debateThread/,
+  'a new debate must never inherit a discarded run\'s thread id');
+assert.match(reviewPr, /who\.rebuttalActual = rebuttalStage\.who/,
+  'the implementer that actually ruled must be tracked, or a rebuttal-only fallback is invisible');
+assert.match(reviewPr, /invalid\.unusableResponse = true/,
+  'a validation failure must be distinguishable from an outage in the posted note');
+assert.doesNotMatch(reviewPr, /send\('rebuttal', who\.debate,/,
+  'the final say must not assume the lane implementer ran the debate');
+assert.match(reviewPr, /runLog\.fallbacks/,
+  'every fallback must be recorded in the run log');
+
+// A main-stage fallback can land on the debate lane's vendor too. Reporting the lane pair
+// there would name an implementer that never ran and hide a same-vendor debate.
+assert.match(reviewPr, /mainActual/,
+  'the implementer that actually ran the main pass must be tracked');
+assert.match(reviewPr, /who: \{ main: who\.mainActual, debate: who\.debateActual, rebuttal: who\.rebuttalActual \}/,
+  'the posted review must name the implementers that actually ran, the arbiter included');
+
+// A stage is only successful when its document validates. Falling back on relay errors
+// alone would leave an unusable answer standing as if the reviewer had reviewed.
+assert.match(reviewPr, /doc: validateFindings\(extractJson\(/,
+  'the main stage must validate inside runStage so an unusable document falls back');
+assert.match(reviewPr, /doc: validateDebate\(extractJson\(/,
+  'the debate stage must validate inside runStage so an unusable document falls back');
+assert.match(reviewPr, /doc: validateFinal\(extractJson\(/,
+  'the final-say stage must validate inside runStage so an unusable document falls back');
+
+// A resumed run must not hand one vendor's thread id to another.
+assert.match(reviewPr, /cached\.debateActual/,
+  'a resumed run must restore the implementer that actually ran the debate');
+
 console.log('wiring.test.mjs: all assertions passed');

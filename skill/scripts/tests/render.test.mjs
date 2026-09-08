@@ -105,4 +105,69 @@ assert.equal(metadataLines[metadataIndex - 1], '',
 assert.match(metadataLines[metadataIndex], /minutes · \*\*Merge risk:\*\* 🟠 High — Defaults to localhost\./,
   'effort and merge risk must render on one line');
 
+// The debate is only worth its cost when the second model does not share the first one's
+// blind spots. If a fallback made both reviewers the same vendor, the review must say so
+// rather than looking identical to a real cross-vendor debate.
+const degraded = renderBody({
+  who: { main: { implementer: 'codex' }, debate: { implementer: 'codex' } },
+  finalDoc: { head: 'abcdef1234', summary: 's', findings: [] },
+  posted: [], unanchored: [],
+  fallbacks: [{ role: 'debate', from: 'claude', to: 'codex' }],
+});
+assert.match(degraded, /same (model|vendor)/i,
+  'a same-vendor debate must be disclosed in the posted review');
+assert.match(degraded, /claude/,
+  'the disclosure must name the implementer that was unavailable');
+
+// A normal cross-vendor run says nothing about fallbacks.
+const normal = renderBody({
+  who: { main: { implementer: 'codex' }, debate: { implementer: 'claude' } },
+  finalDoc: { head: 'abcdef1234', summary: 's', findings: [] },
+  posted: [], unanchored: [], fallbacks: [],
+});
+assert.doesNotMatch(normal, /same (model|vendor)/i,
+  'a healthy run must not carry a degradation notice');
+assert.doesNotMatch(normal, /unavailable/i,
+  'a healthy run must not mention anything being unavailable');
+
+// A cross-vendor fallback still leaves two different models reviewing, so the note fires
+// but the single-model warning must not. Only same-vendor and no-fallback were covered.
+const crossVendor = renderBody({
+  who: { main: { implementer: 'claude' }, debate: { implementer: 'codex' } },
+  finalDoc: { head: 'abcdef1234', summary: 's', findings: [] },
+  posted: [], unanchored: [],
+  fallbacks: [{ role: 'main', from: 'codex', to: 'claude', reason: 'unavailable' }],
+});
+assert.match(crossVendor, /could not be reached/, 'the fallback must still be disclosed');
+assert.doesNotMatch(crossVendor, /same model/i,
+  'two different vendors must not be described as a single-model pass');
+
+// A document that fails validation is not an outage. Publishing "could not be reached"
+// about a schema bug that would fail on every vendor is a false statement on someone's PR.
+const unusable = renderBody({
+  who: { main: { implementer: 'claude' }, debate: { implementer: 'codex' } },
+  finalDoc: { head: 'abcdef1234', summary: 's', findings: [] },
+  posted: [], unanchored: [],
+  fallbacks: [{ role: 'main', from: 'codex', to: 'claude', reason: 'unusable response' }],
+});
+assert.match(unusable, /failed validation/,
+  'an unusable response must be described as such');
+assert.doesNotMatch(unusable, /could not be reached/,
+  'an unusable response must not be reported as an outage');
+
+// The arbiter is a reviewer too: a rebuttal-only fallback onto the main vendor collapses
+// the debate just as thoroughly as a debate-stage one.
+const arbiterCollapse = renderBody({
+  who: {
+    main: { implementer: 'codex' },
+    debate: { implementer: 'claude' },
+    rebuttal: { implementer: 'codex' },
+  },
+  finalDoc: { head: 'abcdef1234', summary: 's', findings: [] },
+  posted: [], unanchored: [],
+  fallbacks: [{ role: 'rebuttal', from: 'claude', to: 'codex', reason: 'unavailable' }],
+});
+assert.match(arbiterCollapse, /same model/i,
+  'a final say that fell back onto the main reviewer must be disclosed as single-model');
+
 console.log('render.test.mjs: all assertions passed');

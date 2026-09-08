@@ -49,6 +49,25 @@ one's blind spots. Pointing both lanes at the same model produces a rebuttal rou
 mostly re-confirms the original findings. The lane configuration below is where you
 enforce that.
 
+### When a vendor is down
+
+If a stage's implementer fails — an outage, a timeout, an exhausted usage limit, or a
+response that will not validate — that stage runs again once on the other configured review
+lane's implementer. One retry, then the stage fails for real.
+
+A response that will not validate counts as a failure worth switching for, but the posted
+note says so in those words rather than claiming an outage — a prompt or schema fault would
+fail on every vendor, and blaming one on someone's pull request would be false.
+
+This keeps a review alive through a single vendor's bad day, at a cost the review states
+plainly: if the fallback puts both reviewers on the same model — including when only the
+final-say stage moves — the posted review says so.
+A same-vendor debate cannot challenge the first pass from a different vendor's blind spots,
+and it would otherwise look identical to a real one.
+
+There is no fallback when both lanes already name the same implementer. Configure two
+vendors, or accept that an outage stops reviews.
+
 ## Requirements
 
 - macOS (the scheduler is launchd; the scripts themselves are portable)
