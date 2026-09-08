@@ -103,6 +103,19 @@ summary body under "Findings outside the diff" rather than dropped.
 comment carrying the head SHA and the finding counts. That marker is the idempotency check
 and is parsed by other tooling, so its format is load-bearing.
 
+**A thread id never travels alone.** The final say resumes the debate model's session. A
+thread id names a conversation inside one vendor's service, so it is stored with the
+implementer that created it and passed only when the two match; otherwise the arbiter starts
+cold and says so in the log. The earlier version restored a bare id from disk and could hand
+one vendor's thread to another after a fallback.
+
+**Fallback crosses vendors, and says so.** A failed stage retries once on the other
+configured lane's implementer. The fallback target is never invented — it is a lane the
+operator configured, already required to be read-only. The session id is dropped when the
+implementer changes, because a thread id names a conversation inside one vendor's service.
+When the fallback collapses both reviewers onto one vendor the posted review discloses it,
+since the debate's whole value is the second model's different blind spots.
+
 ## Failure modes worth knowing
 
 | Symptom | Cause |
@@ -113,3 +126,8 @@ and is parsed by other tooling, so its format is load-bearing.
 | `exit 3` on a manual run | This head SHA already has a review. Pass `--force`. |
 | Review body renders with raw `|` characters | A table cell contained a newline or an unescaped pipe. `render.test.mjs` pins this; run it. |
 | Final-say stage never runs | Expected when the debate contested nothing. |
+| `<role>: <implementer> failed ...; retrying on <other>` | That vendor could not produce a usable review. One retry on the other lane's implementer. |
+| A review carrying a "could not be reached" note | A vendor was unreachable and that stage ran on the other one. |
+| A review carrying a "returned a review that failed validation" note | The vendor answered but its document was unusable. This is not an outage; suspect a prompt or schema change, since it would fail on any vendor. |
+| Either note plus "single-model pass" | The fallback put both reviewers on one vendor. The debate could not challenge the first pass from different blind spots. |
+| `<role>.failed-<vendor>-<timestamp>/` in the run artifacts | A preserved failed attempt. `<role>.previous-...` is a completed earlier attempt kept aside by a `--force` re-run. |

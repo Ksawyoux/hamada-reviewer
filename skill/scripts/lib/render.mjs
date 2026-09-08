@@ -55,7 +55,7 @@ export function renderInline(f, { allowSuggestion = true } = {}) {
  * The walkthrough fields come from the main reviewer; when a document predates them
  * (cached runs), the section falls back to the summary and the changes table is skipped.
  */
-export function renderBody({ who, finalDoc, posted, unanchored }) {
+export function renderBody({ who, finalDoc, posted, unanchored, fallbacks = [] }) {
   const counts = { P0: 0, P1: 0, P2: 0 };
   let contested = 0;
   for (const f of posted) { counts[levelOf(f)] += 1; if (f.status === 'contested') contested += 1; }
@@ -99,6 +99,36 @@ export function renderBody({ who, finalDoc, posted, unanchored }) {
     if (counts.P2) parts.push(`${counts.P2} P2`);
     if (contested) parts.push(`${contested} contested`);
     body += ` ${parts.join(' · ')}`;
+  }
+
+  // The debate's value is that the second model does not share the first one's blind spots.
+  // If falling back collapsed both roles onto one vendor, the reader has to know: the review
+  // looks the same either way, and it is worth materially less.
+  if (fallbacks.length > 0) {
+    // Why it switched matters to the reader. A validation failure is not an outage, and
+    // saying "unavailable" about a schema bug that would fail on every vendor is a false
+    // statement published on someone's pull request.
+    const outage = [...new Set(fallbacks.filter(f => f.reason !== 'unusable response').map(f => f.from))];
+    const unusable = [...new Set(fallbacks.filter(f => f.reason === 'unusable response').map(f => f.from))];
+    const causes = [];
+    if (outage.length) causes.push(`\`${outage.join('`, `')}\` could not be reached`);
+    if (unusable.length) causes.push(`\`${unusable.join('`, `')}\` returned a review that failed validation`);
+
+    body += `\n\n> [!NOTE]\n`;
+    body += `> ${causes.join(', and ')}, so `;
+    body += fallbacks.map(f => `the ${f.role} stage ran on \`${f.to}\``).join(' and ');
+    body += `.`;
+
+    // The arbiter counts as a reviewer. A rebuttal-only fallback onto the main reviewer's
+    // vendor collapses the debate just as thoroughly as a debate-stage one.
+    const second = who.rebuttal || who.debate;
+    if (who.main.implementer === who.debate.implementer
+      || who.main.implementer === second.implementer) {
+      body += ` Both reviewers were therefore the same model, so the debate could not `
+        + `challenge the first pass from a different vendor's blind spots. Treat this `
+        + `review as a single-model pass.`;
+    }
+    body += '\n';
   }
   body += '\n\n';
 

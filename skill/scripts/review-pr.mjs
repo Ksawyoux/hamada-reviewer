@@ -270,17 +270,152 @@ export function loadCachedStages(outDir, head, { force = false } = {}) {
     if (cachedSpecialists && Array.isArray(cachedSpecialists.failed)) {
       cached.specialists = cachedSpecialists;
     }
+    // Which implementer actually ran each stage, so a resumed run does not hand one vendor's
+    // thread id to another and still discloses a fallback it no longer performs itself.
+    if (previous.who?.mainActual) cached.mainActual = previous.who.mainActual;
+    if (previous.who?.debateActual) cached.debateActual = previous.who.debateActual;
+    if (Array.isArray(previous.fallbacks)) cached.fallbacks = previous.fallbacks;
     // The debate session's thread id lets a resumed final-say turn reuse the warm context.
-    try {
-      const debateResult = JSON.parse(fs.readFileSync(path.join(outDir, 'debate', 'result.json'), 'utf8'));
-      cached.debateThreadId = debateResult.threadId || null;
-    } catch {
-      cached.debateThreadId = null;
+    //
+    // It is restored only alongside a completed debate document, and only when the previous
+    // run recorded which implementer produced it. A thread id names a conversation inside
+    // one vendor's service: on its own it is an unlabelled string that the resume path would
+    // happily hand to whichever vendor runs next. That leak is reachable — a debate whose
+    // relay completed on the fallback vendor but whose document then failed validation
+    // leaves a usable result.json behind while the run reports no successful implementer.
+    cached.debateThread = null;
+    if (cached.debate && cached.debateActual) {
+      try {
+        const debateResult = JSON.parse(fs.readFileSync(path.join(outDir, 'debate', 'result.json'), 'utf8'));
+        if (debateResult.status === 'completed' && debateResult.threadId) {
+          cached.debateThread = {
+            id: debateResult.threadId,
+            implementer: cached.debateActual.implementer,
+          };
+        }
+      } catch {
+        cached.debateThread = null;
+      }
     }
     return cached;
   } catch {
     return {};
   }
+}
+
+// ============================================================ fallback
+
+/**
+ * Where a failed stage goes next: the other review lane's implementer.
+ *
+ * The fallback target is deliberately a lane the operator already configured rather than an
+ * invented one. It is known to exist, known to be read-only, and carries its own model and
+ * effort. When both lanes name the same implementer there is nowhere to go, and the caller
+ * raises the original error instead of pretending it retried.
+ */
+export function fallbackFor(who, roles) {
+  const other = who.implementer === roles.main.implementer ? roles.debate : roles.main;
+  if (!other || other.implementer === who.implementer) return null;
+  return other;
+}
+
+/**
+ * Run one stage, and if its implementer cannot produce a usable result, run it once more on
+ * the other one.
+ *
+ * A vendor outage used to take the whole review down: on 2026-09-08 a usage limit on one
+ * account failed every run outright. Both a relay failure and an unusable document count,
+ * because from here they are the same thing — this reviewer did not produce a review.
+ *
+ * The session is dropped on the way across. A thread id names a conversation inside one
+ * vendor's service and means nothing to another, so resuming with it would either error or,
+ * worse, silently start a cold session while the caller believes it is warm.
+ */
+export async function runStage({ role, who, brief, session = null, roles, send, onFallback, outDir = null }) {
+  try {
+    return { run: await send(role, who, brief, session), who };
+  } catch (error) {
+    const other = fallbackFor(who, roles);
+    if (!other) {
+      log(`${role}: ${who.implementer} failed and no other implementer is configured to fall back to`);
+      throw error;
+    }
+    const reason = error.unusableResponse ? 'unusable response' : 'unavailable';
+    log(`${role}: ${who.implementer} failed (${error.message}); retrying on ${other.implementer}`);
+    // Keep the failed attempt's artifacts. The retry writes to the same <outDir>/<role>/,
+    // so without this the evidence of why the first vendor failed is overwritten by the
+    // vendor that worked — and that evidence is the whole reason you look here after an
+    // outage. The canonical directory is left free for the successful attempt, because the
+    // resume path reads the debate thread id out of it.
+    if (outDir) {
+      try {
+        const from = path.join(outDir, role);
+        if (fs.existsSync(from)) {
+          // A run's outDir is keyed by head sha and reused across --force re-runs, so the
+          // directory may already hold a *completed* earlier attempt. Label what is actually
+          // there, and make the name unique so a second failure of the same role by the same
+          // implementer does not hit ENOTEMPTY and silently lose the newer evidence.
+          let outcome = 'failed';
+          try {
+            const prior = JSON.parse(fs.readFileSync(path.join(from, 'result.json'), 'utf8'));
+            if (prior.status === 'completed') outcome = 'previous';
+          } catch { /* no readable result.json: treat it as the failed attempt */ }
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          fs.renameSync(from, path.join(outDir, `${role}.${outcome}-${who.implementer}-${stamp}`));
+        }
+      } catch (moveError) {
+        log(`${role}: could not preserve the failed attempt's artifacts (${moveError.message})`);
+      }
+    }
+    try {
+      const run = await send(role, other, brief, null);
+      // Recorded only now. Announcing the switch before the retry meant a fallback that
+      // then failed still left an entry in the run log, which a later resumed run inherited
+      // and published as a fallback that never happened.
+      if (onFallback) onFallback(who, other, reason);
+      return { run, who: other };
+    } catch (fallbackError) {
+      log(`${role}: fallback to ${other.implementer} also failed (${fallbackError.message})`);
+      throw error;
+    }
+  }
+}
+
+/**
+ * Give every failed specialist one attempt on the other implementer.
+ *
+ * A single specialist failing is already survivable — the run reports the axis as
+ * unexamined and refuses to approve. A whole vendor being unavailable would cost every
+ * axis at once, which turns a good review into a COMMENT with nothing in it.
+ */
+export async function retrySpecialists({ results, who, roles, runJobs, briefFor, onFallback }) {
+  const failed = results.filter(r => r.error);
+  if (failed.length === 0) return results;
+
+  const other = fallbackFor(who, roles);
+  if (!other) {
+    log(`specialists: ${failed.length} failed and no other implementer is configured`);
+    return results;
+  }
+
+  log(`specialists: retrying ${failed.map(r => r.role).join(', ')} on ${other.implementer}`);
+  const jobs = failed.map(r => ({
+    role: r.role,
+    who: other,
+    brief: briefFor(r.role.replace('specialist-', '')),
+  }));
+  const retried = await runJobs(jobs);
+  const byRole = new Map(retried.map(r => [r.role, r]));
+  return results.map(r => {
+    if (!r.error || !byRole.has(r.role)) return r;
+    const attempt = byRole.get(r.role);
+    // A retry that also failed reports the ORIGINAL reason, matching the stage rule. The
+    // fallback vendor's message describes the second attempt and hides why the axis was in
+    // trouble to begin with.
+    if (attempt.error) return r;
+    if (onFallback) onFallback(who, other, 'unavailable');
+    return attempt;
+  });
 }
 
 // ============================================================ flow
@@ -327,8 +462,24 @@ async function main() {
       main: resolveRole('main', { explicit: opts.main, lane: opts.mainLane, cwd: clone }),
       debate: resolveRole('debate', { explicit: opts.debate, lane: opts.debateLane, cwd: clone }),
     };
+    // Which implementer actually ran each role. They start as the lane pair and move only
+    // when a stage falls back; a resumed run inherits them so the final say still resumes
+    // the thread of the vendor that opened it.
+    who.mainActual = cached.mainActual || who.main;
+    who.debateActual = cached.debateActual || who.debate;
     runLog.who = who;
     save();
+
+    runLog.fallbacks = cached.fallbacks || [];
+    const noteFallback = (role) => (from, to, reason) => {
+      const entry = { role, from: from.implementer, to: to.implementer, reason };
+      // A resumed run inherits the earlier fallbacks, so re-recording the same switch would
+      // render the same sentence twice in the posted note.
+      const already = runLog.fallbacks.some(f =>
+        f.role === entry.role && f.from === entry.from && f.to === entry.to);
+      if (!already) runLog.fallbacks.push(entry);
+      save();
+    };
 
     let requestText = '';
     if (opts.requestB64) {
@@ -348,7 +499,7 @@ async function main() {
     };
     const send = (role, implementer, brief, session = null) =>
       dispatch({ role, who: implementer, brief, cwd: worktree, outDir, timeout: opts.timeout, session });
-    let debateThreadId = cached.debateThreadId || null;
+    let debateThread = cached.debateThread || null;
 
     // --- 1. main review
     let findings;
@@ -362,8 +513,26 @@ async function main() {
         STANDARDS: findStandards(worktree),
         SCHEMA_FINDINGS: schemaSection(1),
       });
-      const mainRun = send('main', who.main, mainBrief);
-      findings = validateFindings(extractJson(mainRun.text));
+      const mainStage = await runStage({
+        role: 'main', who: who.main, brief: mainBrief, roles: who, outDir,
+        // Validation runs inside the stage on purpose. A document that will not validate is
+        // not a review, so it earns the same fallback a dead relay does.
+        send: (role, implementer, brief, session) => {
+          const stageRun = send(role, implementer, brief, session);
+          try {
+            return { ...stageRun, doc: validateFindings(extractJson(stageRun.text)) };
+          } catch (invalid) {
+            // The relay answered; the document is unusable. Still worth the other
+            // vendor, but it is not an outage and the posted note must not claim one.
+            invalid.unusableResponse = true;
+            throw invalid;
+          }
+        },
+        onFallback: noteFallback('main'),
+      });
+      const mainRun = mainStage.run;
+      who.mainActual = mainStage.who;
+      findings = mainRun.doc;
       findings.findings = findings.findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
       runLog.stages.main = { seconds: mainRun.seconds, doc: findings };
       save();
@@ -381,9 +550,32 @@ async function main() {
         FINDINGS_JSON: JSON.stringify(findings, null, 2),
         SCHEMA_DEBATE: schemaSection(2),
       });
-      const debateRun = send('debate', who.debate, debateBrief);
-      debate = validateDebate(extractJson(debateRun.text), findings);
-      debateThreadId = debateRun.threadId || debateThreadId;
+      const debateStage = await runStage({
+        role: 'debate', who: who.debate, brief: debateBrief, roles: who, outDir,
+        send: (role, implementer, brief, session) => {
+          const stageRun = send(role, implementer, brief, session);
+          try {
+            return { ...stageRun, doc: validateDebate(extractJson(stageRun.text), findings) };
+          } catch (invalid) {
+            // The relay answered; the document is unusable. Still worth the other
+            // vendor, but it is not an outage and the posted note must not claim one.
+            invalid.unusableResponse = true;
+            throw invalid;
+          }
+        },
+        onFallback: noteFallback('debate'),
+      });
+      const debateRun = debateStage.run;
+      // The final say resumes this session, and the specialists run beside it, so both must
+      // follow the implementer that actually answered rather than the one the lane names.
+      who.debateActual = debateStage.who;
+      debate = debateRun.doc;
+      // Never inherit the previous attempt's id. `|| debateThreadId` kept a discarded run's
+      // thread whenever the new one reported none, which is how another vendor's id used to
+      // reach the final say.
+      debateThread = debateRun.threadId
+        ? { id: debateRun.threadId, implementer: debateStage.who.implementer }
+        : null;
       debate.new_findings = debate.new_findings.filter(f => (f.confidence ?? 1) >= opts.minConfidence);
       runLog.stages.debate = { seconds: debateRun.seconds, doc: debate };
       save();
@@ -415,8 +607,35 @@ async function main() {
           DEBATE_JSON: JSON.stringify(debate, null, 2),
           SCHEMA_FINAL: schemaSection(3),
         });
-        const rebuttalRun = send('rebuttal', who.debate, rebuttalBrief, debateThreadId);
-        finalDoc = validateFinal(extractJson(rebuttalRun.text), findings, debate);
+        // Resume only a thread this implementer owns. A mismatch means the debate ran
+        // somewhere else, so the arbiter starts cold rather than being handed a string that
+        // is meaningless to it.
+        const resumable = debateThread && debateThread.implementer === who.debateActual.implementer
+          ? debateThread.id
+          : null;
+        if (debateThread && !resumable) {
+          log(`rebuttal: debate thread belongs to ${debateThread.implementer}, `
+            + `not ${who.debateActual.implementer}; starting a cold session`);
+        }
+        const rebuttalStage = await runStage({
+          role: 'rebuttal', who: who.debateActual, brief: rebuttalBrief,
+          session: resumable, roles: who, outDir,
+          send: (role, implementer, brief, session) => {
+            const stageRun = send(role, implementer, brief, session);
+            try {
+              return { ...stageRun, doc: validateFinal(extractJson(stageRun.text), findings, debate) };
+            } catch (invalid) {
+              // The relay answered; the document is unusable. Still worth the other
+              // vendor, but it is not an outage and the posted note must not claim one.
+              invalid.unusableResponse = true;
+              throw invalid;
+            }
+          },
+          onFallback: noteFallback('rebuttal'),
+        });
+        const rebuttalRun = rebuttalStage.run;
+        who.rebuttalActual = rebuttalStage.who;
+        finalDoc = rebuttalRun.doc;
         runLog.stages.rebuttal = { seconds: rebuttalRun.seconds, doc: finalDoc };
         save();
         log(`rebuttal: ${finalDoc.findings.length} finding(s) carried through with final status`);
@@ -442,10 +661,23 @@ async function main() {
     if (!specialists) {
       const jobs = selected.map(name => ({
         role: `specialist-${name}`,
-        who: who.debate,
+        who: who.debateActual,
         brief: specialistBrief(name, { baseRef, headSha: pr.head }),
       }));
-      const results = await dispatchAll({ jobs, cwd: worktree, outDir, timeout: opts.timeout });
+      let results = await dispatchAll({ jobs, cwd: worktree, outDir, timeout: opts.timeout });
+      // A separate out-dir for the retry: dispatchAll writes artifacts to <outDir>/<role>/,
+      // and reusing it would overwrite the failed attempt's artifacts, which are what you
+      // read to find out why it failed.
+      results = await retrySpecialists({
+        results,
+        who: who.debateActual,
+        roles: who,
+        runJobs: retryJobs => dispatchAll({
+          jobs: retryJobs, cwd: worktree, outDir: path.join(outDir, 'retry'), timeout: opts.timeout,
+        }),
+        briefFor: name => specialistBrief(name, { baseRef, headSha: pr.head }),
+        onFallback: noteFallback('specialists'),
+      });
       const found = [];
       const ran = [];
       const failed = [];
@@ -494,7 +726,10 @@ async function main() {
       if (a.snapped) body += `\n_(anchored to the nearest diff line; the finding named ${f.line_start}-${f.line_end})_\n`;
       comments.push({ ...a, body });
     }
-    const body = renderBody({ who, finalDoc, posted: toPost, unanchored });
+    const body = renderBody({
+      who: { main: who.mainActual, debate: who.debateActual, rebuttal: who.rebuttalActual },
+      finalDoc, posted: toPost, unanchored, fallbacks: runLog.fallbacks || [],
+    });
 
     runLog.posted = {
       body,
