@@ -24,11 +24,12 @@ import { run, text, log } from './lib/shell.mjs';
 import { parseTarget, parseOrigin, projectPath, fetchPR, alreadyReviewed, fetchSpec, postReview } from './lib/forge.mjs';
 import { diffLineMap, anchor } from './lib/diff.mjs';
 import { resolveRole, dispatch, dispatchAll, extractJson } from './lib/dispatch.mjs';
-import { selectSpecialists, specialistBrief, validateSpecialist, dedupeSpecialists, specialistVerdict } from './lib/specialists.mjs';
+import { selectSpecialists, specialistBrief, validateSpecialist, dedupeSpecialists, reviewVerdict } from './lib/specialists.mjs';
 import { validateFindings, validateDebate, validateFinal } from './lib/validate.mjs';
 import { renderInline, renderBody } from './lib/render.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 const HELP = `debate-review · review-pr.mjs
 
@@ -194,7 +195,8 @@ function findStandards(worktree) {
  * died mid-way resumes from the last completed stage; --force ignores the cache because
  * a mention is an explicit ask for a fresh pass.
  */
-function loadCachedStages(outDir, head) {
+export function loadCachedStages(outDir, head, { force = false } = {}) {
+  if (force) return {};
   try {
     const previous = JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8'));
     if (previous.pr?.head !== head) return {};
@@ -202,7 +204,15 @@ function loadCachedStages(outDir, head) {
     if (previous.stages?.main?.doc) cached.main = previous.stages.main.doc;
     if (previous.stages?.debate?.doc) cached.debate = previous.stages.debate.doc;
     if (previous.stages?.rebuttal?.doc) cached.rebuttal = previous.stages.rebuttal.doc;
-    if (previous.stages?.specialists?.doc) cached.specialists = previous.stages.specialists.doc;
+    // A specialists document written before the `failed` field existed cannot say whether
+    // an axis was skipped, and deduplication of that era discarded colliding findings
+    // outright. Resuming from one can approve a pull request whose specialist failed, so
+    // it is dropped and the stage is re-run. Cost is one extra specialist pass; the
+    // alternative is an incorrect APPROVE.
+    const cachedSpecialists = previous.stages?.specialists?.doc;
+    if (cachedSpecialists && Array.isArray(cachedSpecialists.failed)) {
+      cached.specialists = cachedSpecialists;
+    }
     // The debate session's thread id lets a resumed final-say turn reuse the warm context.
     try {
       const debateResult = JSON.parse(fs.readFileSync(path.join(outDir, 'debate', 'result.json'), 'utf8'));
@@ -242,7 +252,7 @@ async function main() {
 
   // Read the cache before the first save() below, or a retry would clobber the very
   // state it is supposed to resume from.
-  const cached = loadCachedStages(outDir, pr.head);
+  const cached = loadCachedStages(outDir, pr.head, { force: opts.force });
   const runLog = { schema: 'debate-review.run.v1', target, pr, outDir, startedAt: new Date().toISOString(), stages: {} };
   if (cached.main) runLog.stages.main = { doc: cached.main };
   if (cached.debate) runLog.stages.debate = { doc: cached.debate };
@@ -371,27 +381,42 @@ async function main() {
       const results = await dispatchAll({ jobs, cwd: worktree, outDir, timeout: opts.timeout });
       const found = [];
       const ran = [];
+      const failed = [];
       for (const r of results) {
         const name = r.role.replace('specialist-', '');
-        if (r.error) { log(`WARNING specialist ${name} failed: ${r.error.message}`); continue; }
+        if (r.error) {
+          log(`WARNING specialist ${name} failed: ${r.error.message}`);
+          failed.push(name);
+          continue;
+        }
         try {
           found.push(...validateSpecialist(r.text, name).findings);
           ran.push(name);
         } catch (error) {
           log(`WARNING specialist ${name} unusable: ${error.message}`);
+          failed.push(name);
         }
       }
       const taken = (finalDoc.findings || []).map(f => ({ file: f.file, line: f.line_start }));
-      specialists = { ran, findings: dedupeSpecialists(found, taken) };
+      const split = dedupeSpecialists(found, taken);
+      specialists = { ran, failed, findings: split.kept, suppressed: split.suppressed };
       runLog.stages.specialists = { doc: specialists };
       save();
       log(`specialists: ${specialists.findings.length} finding(s) from ${ran.length ? ran.join(', ') : 'no completed run'}`);
     }
-    const { event: verdictEvent, blocking: specialistBlocking } = specialistVerdict(specialists.findings);
 
     // --- 4. choose what to post and anchor it to the diff
     const toPost = (finalDoc.findings || []).filter(f =>
       f.status === 'agreed' || (f.status === 'contested' && opts.contested === 'post'));
+
+    // Cached stage documents written before these fields existed have no `suppressed` and no
+    // `failed`; both default so an old run.json still loads.
+    const specialistEvidence = [...(specialists.findings || []), ...(specialists.suppressed || [])];
+    const { event: verdictEvent, debatedBlocking, specialistBlocking, incomplete } = reviewVerdict({
+      debated: finalDoc.findings || [],
+      specialists: specialistEvidence,
+      failedSpecialists: specialists.failed || [],
+    });
 
     const comments = [];
     const unanchored = [];
@@ -430,12 +455,21 @@ async function main() {
       if (!a) { vUnanchored.push(f); continue; }
       vComments.push({ ...a, body: vBodyInline });
     }
-    const advisory = specialists.findings.length - specialistBlocking.length;
-    let vBody = `<!-- debate-review-specialists head=${pr.head} verdict=${verdictEvent} blocking=${specialistBlocking.length} -->\n`;
+    const advisory = (specialists.findings || []).filter(f => f.severity === 'low').length;
+    let vBody = `<!-- debate-review-specialists head=${pr.head} verdict=${verdictEvent} blocking=${debatedBlocking.length + specialistBlocking.length} -->\n`;
     vBody += `**Specialist pass** — ${specialists.ran.length ? specialists.ran.join(' · ') : 'none ran'}.\n\n`;
-    vBody += specialistBlocking.length > 0
-      ? `${specialistBlocking.length} blocking finding(s) drive **${verdictEvent}**.`
-      : `No blocking findings from the specialist pass — **${verdictEvent}**.`;
+    const blockerCount = debatedBlocking.length + specialistBlocking.length;
+    if (blockerCount > 0) {
+      const parts = [];
+      if (debatedBlocking.length) parts.push(`${debatedBlocking.length} agreed`);
+      if (specialistBlocking.length) parts.push(`${specialistBlocking.length} specialist`);
+      vBody += `${blockerCount} blocking finding(s) (${parts.join(', ')}) drive **${verdictEvent}**.`;
+    } else if (incomplete.length > 0) {
+      vBody += `No blocking findings, but **${incomplete.join(', ')}** did not complete. `
+        + `That axis was not examined, so this run does not approve — **${verdictEvent}**.`;
+    } else {
+      vBody += `No blocking findings from any pass — **${verdictEvent}**.`;
+    }
     if (advisory > 0) vBody += ` ${advisory} advisory finding(s) attached as comments.`;
     if (vUnanchored.length > 0) {
       vBody += `\n\n<details><summary>${vUnanchored.length} finding(s) outside the diff</summary>\n\n`
@@ -450,7 +484,9 @@ async function main() {
         const range = c.start_line ? `${c.start_line}-${c.line}` : String(c.line);
         process.stdout.write(`\n===== ${c.path}:${range} =====\n${c.body}\n`);
       }
-      if (specialists.ran.length > 0) {
+      // A pass where every specialist failed still has a verdict to state: gating on `ran`
+      // alone silently swallowed it and let the run look clean.
+      if (specialists.ran.length > 0 || (specialists.failed || []).length > 0) {
         process.stdout.write(`\n===== SPECIALIST VERDICT: ${verdictEvent} =====\n${vBody}\n`);
         for (const c of vComments) {
           const range = c.start_line ? `${c.start_line}-${c.line}` : String(c.line);
@@ -465,7 +501,7 @@ async function main() {
       log(`posted ${comments.length} inline comment(s): ${result.url}`);
       process.stdout.write(`${result.url}\n`);
 
-      if (specialists.ran.length > 0) {
+      if (specialists.ran.length > 0 || (specialists.failed || []).length > 0) {
         try {
           const vResult = postReview(target, pr, vBody, vComments, verdictEvent);
           runLog.specialistReview = vResult;
@@ -480,11 +516,22 @@ async function main() {
             + (vComments.length > 0
               ? `\n\n<details><summary>${vComments.length} finding(s) could not be anchored inline</summary>\n\n${vComments.map(c => c.body).join('\n---\n')}\n\n</details>`
               : '');
-          const vResult = postReview(target, pr, folded, [], verdictEvent);
-          runLog.specialistReview = vResult;
-          save();
-          log(`specialist verdict ${verdictEvent} posted (body-only): ${vResult.url}`);
-          process.stdout.write(`${vResult.url}\n`);
+          try {
+            const vResult = postReview(target, pr, folded, [], verdictEvent);
+            runLog.specialistReview = vResult;
+            save();
+            log(`specialist verdict ${verdictEvent} posted (body-only): ${vResult.url}`);
+            process.stdout.write(`${vResult.url}\n`);
+          } catch (bodyOnlyError) {
+            // The debate review already landed. Failing the run here would leave the
+            // trigger unhandled and the next attempt would post that review a second
+            // time. Losing the verdict is the safer half of the trade: no verdict is
+            // never a false APPROVE.
+            runLog.specialistReviewError = bodyOnlyError.message;
+            save();
+            log(`ERROR verdict review could not be posted (${bodyOnlyError.message}); `
+              + `the debate review is already posted, so this run is not retried`);
+          }
         }
       }
     }
@@ -495,7 +542,9 @@ async function main() {
   }
 }
 
-main().catch(error => {
-  process.stderr.write(`review-pr: ${error.message}\n`);
-  process.exit(1);
-});
+if (isMain) {
+  main().catch(error => {
+    process.stderr.write(`review-pr: ${error.message}\n`);
+    process.exit(1);
+  });
+}

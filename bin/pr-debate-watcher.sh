@@ -24,6 +24,9 @@ REVIEW_PR="${HOME}/.claude/skills/debate-review/scripts/review-pr.mjs"
 TOKEN_MINTER="${HOME}/.claude/scripts/gh-app-token.mjs"
 MENTION_SCAN="${HOME}/.claude/scripts/pr-mention-scan.mjs"
 MENTION_STATE="${STATE_DIR}/handled-mentions"
+ATTEMPT_STATE="${STATE_DIR}/attempts"
+MAX_ATTEMPTS=3
+ALLOW_FILE="${STATE_DIR}/allowed-triggers"
 BOT_LOGIN="hamada-reviewer[bot]"
 TRIGGER="@hamada-reviewer"
 DRY_RUN=""
@@ -37,7 +40,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Whether this is a first run has to be decided before the state files are created just
+# below, or the seeding branch can never fire and a fresh install answers every historical
+# mention at once.
+SEED_RUN=0
+[ -f "${MENTION_STATE}" ] || SEED_RUN=1
+
 mkdir -p "${STATE_DIR}" "$(dirname "${LOG}")"
+touch "${MENTION_STATE}" "${ATTEMPT_STATE}" 2>/dev/null || true
+# shellcheck disable=SC1091
+source "${HOME}/.claude/scripts/lib/mention-state.sh"
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "${LOG}"; }
 
 # One review at a time. A lock older than three hours belongs to a crashed run.
@@ -58,27 +70,34 @@ command -v gh >/dev/null || { log "ERROR gh not on PATH"; exit 1; }
 
 # The app token covers discovery and posting alike, so the run never depends on
 # the human keyring being unlocked.
-if ! TOKEN="$(node "${TOKEN_MINTER}" --any 2>>"${LOG}")"; then
-  log "ERROR could not mint an installation token"
+TOKEN_FILE="$(mktemp)"
+if ! mint_token "${TOKEN_MINTER}" > "${TOKEN_FILE}"; then
+  rm -f "${TOKEN_FILE}"
+  if printf '%s' "${MINT_ERROR:-}" | grep -qi 'fetch failed\|ENOTFOUND\|ETIMEDOUT\|ECONNRESET'; then
+    log "network unavailable, could not mint a token after ${TOKEN_RETRIES:-3} attempts; will retry next cycle"
+  else
+    log "ERROR could not mint an installation token: ${MINT_ERROR:-unknown}"
+  fi
   exit 1
 fi
+TOKEN="$(cat "${TOKEN_FILE}")"
+rm -f "${TOKEN_FILE}"
 export GH_TOKEN="${TOKEN}" GITHUB_TOKEN="${TOKEN}"
 
 # Reviews run on mention only. Nothing here scans for open pull requests or reviews
 # automatically; the only trigger is an "@hamada-reviewer" comment.
 
-# On-demand rounds: anyone writing "@hamada-reviewer" on an open pull request gets
-# a fresh review, even on a head sha that was reviewed before. The first run only
-# records what is already there, so historical comments do not all fire at once.
-if [ ! -f "${MENTION_STATE}" ]; then
-  touch "${MENTION_STATE}"
+# On-demand rounds: an authorized account writing "@hamada-reviewer" on an open pull
+# request gets a fresh review, even on a head sha that was reviewed before. The first run
+# only records what is already there, so historical comments do not all fire at once.
+if [ "${SEED_RUN}" -eq 1 ]; then
   node "${MENTION_SCAN}" --owner "${AUTHOR}" --trigger "${TRIGGER}" --bot "${BOT_LOGIN}" \
-    --state "${MENTION_STATE}" >/dev/null 2>>"${LOG}"
+    --state "${MENTION_STATE}" --allow-file "${ALLOW_FILE}" --mark-handled >/dev/null 2>>"${LOG}"
   log "seeded mention state; mentions posted from now on will trigger a review"
 fi
 
 node "${MENTION_SCAN}" --owner "${AUTHOR}" --trigger "${TRIGGER}" --bot "${BOT_LOGIN}" \
-  --state "${MENTION_STATE}" 2>>"${LOG}" | while IFS="$(printf '\t')" read -r url comment_id; do
+  --state "${MENTION_STATE}" --allow-file "${ALLOW_FILE}" 2>>"${LOG}" | while IFS="$(printf '\t')" read -r url comment_id; do
   [ -n "${url}" ] || continue
   log "mention on ${url} (comment ${comment_id}) — reviewing with --force"
   # A mention is an explicit ask, so --force overrides the one-review-per-head rule;
@@ -87,8 +106,20 @@ node "${MENTION_SCAN}" --owner "${AUTHOR}" --trigger "${TRIGGER}" --bot "${BOT_L
   out="$(node "${REVIEW_PR}" "${url}" ${DRY_RUN} --force --timeout 20m 2>&1)"
   code=$?
   case "${code}" in
-    0) log "posted (on demand) ${url}" ;;
-    *) log "FAILED (on demand) ${url} exit ${code}"; printf '%s\n' "${out}" | tail -20 >> "${LOG}" ;;
+    0) record_success_all "${comment_id}"; log "posted (on demand) ${url}" ;;
+    3) record_success_all "${comment_id}"; log "already reviewed at this head ${url}" ;;
+    *)
+      # Every trigger in the group carries its own budget, so a late arrival cannot
+      # inherit an older comment's exhausted count.
+      record_failure_all "${comment_id}"
+      if attempts_exhausted_all "${comment_id}"; then
+        give_up_all "${comment_id}"
+        log "GIVING UP on ${url} after ${MAX_ATTEMPTS} attempts (exit ${code})"
+      else
+        log "FAILED ${url} exit ${code}, will retry next cycle"
+      fi
+      printf '%s\n' "${out}" | tail -20 >> "${LOG}"
+      ;;
   esac
 done
 

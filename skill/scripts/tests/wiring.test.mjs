@@ -1,0 +1,67 @@
+/**
+ * The unit tests exercise exported helpers. That leaves a gap: every helper can be correct
+ * while the production code stops calling it, and the suite stays green. These assertions
+ * pin the call sites themselves.
+ *
+ * They are structural, and structural tests are blunt — they check that the wiring is
+ * present, not that it behaves. They exist because the alternative for these paths is a
+ * live GitHub pull request. Where behaviour can be tested directly it is tested directly,
+ * in the other files in this directory.
+ */
+import assert from 'node:assert/strict';
+import { readBin, readSkill } from './paths.mjs';
+
+const reviewPr = readSkill('scripts/review-pr.mjs');
+const watcher = readBin('pr-debate-watcher.sh');
+const scanner = readBin('pr-mention-scan.mjs');
+
+// --- the verdict must be fed every source of evidence ------------------------------
+assert.match(reviewPr, /reviewVerdict\(\{/,
+  'review-pr.mjs must compute its verdict through reviewVerdict');
+assert.match(reviewPr, /debated:\s*finalDoc\.findings/,
+  'debated findings must reach the verdict, or an agreed blocker can ship with APPROVE');
+assert.match(reviewPr, /specialists\.suppressed/,
+  'suppressed specialist findings must reach the verdict as evidence');
+assert.match(reviewPr, /failedSpecialists:\s*specialists\.failed/,
+  'failed specialists must reach the verdict, or an unexamined axis reads as clean');
+assert.doesNotMatch(reviewPr, /specialistVerdict\(/,
+  'the specialist-only verdict function must not come back');
+
+// --- an all-failed specialist pass must still post its verdict ---------------------
+const gate = /specialists\.ran\.length > 0 \|\| \(specialists\.failed \|\| \[\]\)\.length > 0/g;
+assert.equal((reviewPr.match(gate) || []).length, 2,
+  'both the dry-run and the posting path must post a verdict when every specialist failed');
+assert.doesNotMatch(reviewPr, /if \(specialists\.ran\.length > 0\) \{/,
+  'gating the verdict on ran alone silently swallows an all-failed pass');
+
+// --- a stale specialist cache must not be trusted ----------------------------------
+assert.match(reviewPr, /Array\.isArray\(cachedSpecialists\.failed\)/,
+  'a specialists cache without a failed field must be discarded, not defaulted');
+
+// --- force must reach the cache ----------------------------------------------------
+assert.match(reviewPr, /loadCachedStages\(outDir, pr\.head, \{ force: opts\.force \}\)/,
+  '--force must be passed through to the stage cache');
+
+// --- the watcher must own trigger state --------------------------------------------
+assert.match(watcher, /mint_token "\$\{TOKEN_MINTER\}"/,
+  'the watcher must mint through the retrying helper');
+assert.match(watcher, /record_success_all "\$\{comment_id\}"/,
+  'a successful review must mark every trigger id handled');
+assert.match(watcher, /record_failure_all "\$\{comment_id\}"/,
+  'a failed review must charge every trigger id its own attempt');
+assert.match(watcher, /attempts_exhausted_all "\$\{comment_id\}"/,
+  'a group is retired only when every id in it is exhausted');
+assert.doesNotMatch(watcher, /^\s*0\) log "posted/m,
+  'the success path must record state, not only log');
+
+// --- the scanner must authorize and paginate ---------------------------------------
+assert.match(scanner, /if \(!isAuthorized\(comment\.user\?\.login/,
+  'every trigger must pass the authorization check');
+assert.match(scanner, /await paginate\(/,
+  'the scanner must paginate rather than reading one page');
+assert.doesNotMatch(scanner, /per_page=100`\);/,
+  'no call site may keep the old single-page read');
+assert.match(scanner, /commentIds\.join\(','\)/,
+  'every trigger id on a pull request must be emitted, not just the last');
+
+console.log('wiring.test.mjs: all assertions passed');

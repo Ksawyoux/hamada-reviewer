@@ -37,6 +37,8 @@ run mkdir -p "${SKILL_DEST}" "${BIN_DEST}" "${STATE_DIR}" "${LOG_DIR}"
 run rsync -a --delete "${REPO_DIR}/skill/" "${SKILL_DEST}/"
 
 echo "Installing the watcher scripts into ${BIN_DEST}"
+run mkdir -p "${BIN_DEST}/lib"
+run cp "${REPO_DIR}/bin/lib/mention-state.sh" "${BIN_DEST}/lib/mention-state.sh"
 for f in pr-debate-watcher.sh gh-app-token.mjs pr-mention-scan.mjs; do
   run cp "${REPO_DIR}/bin/${f}" "${BIN_DEST}/${f}"
   run chmod +x "${BIN_DEST}/${f}"

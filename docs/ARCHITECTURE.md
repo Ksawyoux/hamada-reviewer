@@ -107,7 +107,8 @@ and is parsed by other tooling, so its format is load-bearing.
 
 | Symptom | Cause |
 | --- | --- |
-| `pr-mention-scan: fetch failed` | Could not reach the GitHub API. Network, not auth — an expired token gives an explicit error instead. |
+| `network unavailable, could not mint a token` | The machine could not reach GitHub, usually asleep or offline. Retried with backoff; the trigger survives. |
+| `GIVING UP on <url> after 3 attempts` | A review failed three times. The trigger is marked handled to stop the loop; re-comment to try again. |
 | Watcher log stops updating | Usually a full disk. The log is written every invocation, so a full disk silences the bot completely. |
 | `exit 3` on a manual run | This head SHA already has a review. Pass `--force`. |
 | Review body renders with raw `|` characters | A table cell contained a newline or an unescaped pipe. `render.test.mjs` pins this; run it. |
