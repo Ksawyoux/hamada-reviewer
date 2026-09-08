@@ -42,6 +42,27 @@ export function isAuthorized(login, { owner: repositoryOwner, allowed: allowlist
   return allowlist.has(who);
 }
 
+const MAX_REQUEST = 1000;
+
+/**
+ * The text a person wrote alongside the trigger, which is what they actually want looked
+ * at. Collapsed to one line because the scanner's output is tab-separated, and capped
+ * because the diff is the thing the reviewer is supposed to be reading.
+ */
+export function extractRequest(body, triggerPhrase) {
+  const source = String(body || '');
+  const phrase = String(triggerPhrase || '');
+  if (!phrase) return '';
+  // Match case-insensitively on the original string rather than indexing into a lowercased
+  // copy: toLowerCase() is not length-preserving in UTF-16 (U+0130 lowercases to two code
+  // units), so a body containing one shifted the slice and ate the first character of the
+  // request.
+  const found = new RegExp(phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').exec(source);
+  if (!found) return '';
+  const after = source.slice(found.index + found[0].length);
+  return after.replace(/\s+/g, ' ').trim().slice(0, MAX_REQUEST);
+}
+
 function loadAllowlist(filePath) {
   if (!filePath) return new Set();
   try {
@@ -155,9 +176,12 @@ if (isMain) {
         // of their ids: one review answers all of them, and the watcher must be able to
         // mark every one handled. Emitting only the last would leave the others unhandled
         // and re-trigger the same review every cycle.
-        const ids = wanted.get(item.html_url) || [];
-        ids.push(comment.id);
-        wanted.set(item.html_url, ids);
+        const entry = wanted.get(item.html_url) || { ids: [], request: '' };
+        entry.ids.push(comment.id);
+        // Several comments can trigger one review. The first one that actually asked for
+        // something is the request; a later bare mention must not blank it.
+        if (!entry.request) entry.request = extractRequest(comment.body, trigger);
+        wanted.set(item.html_url, entry);
       }
     }
   }
@@ -167,7 +191,10 @@ if (isMain) {
   if (markHandled && fresh.length) {
     fs.appendFileSync(statePath, `${fresh.join('\n')}\n`);
   }
-  for (const [url, commentIds] of wanted) {
-    process.stdout.write(`${url}\t${commentIds.join(',')}\n`);
+  for (const [url, entry] of wanted) {
+    // base64 so the request cannot contain a tab, a newline, or anything a shell would
+    // interpret on its way to the reviewer.
+    const encoded = entry.request ? Buffer.from(entry.request, 'utf8').toString('base64') : '';
+    process.stdout.write(`${url}\t${entry.ids.join(',')}\t${encoded}\n`);
   }
 }

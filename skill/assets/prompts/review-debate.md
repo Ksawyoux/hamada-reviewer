@@ -13,6 +13,8 @@ defend there — a challenge you cannot support gets withdrawn with a named reas
 - Findings under review:
 {{FINDINGS_JSON}}
 
+{{REQUEST}}
+
 ## Stance
 Default to skepticism in both directions. The three verdicts are not symmetric. `refute` has the
 highest bar.

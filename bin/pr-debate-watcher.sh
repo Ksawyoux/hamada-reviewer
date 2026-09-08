@@ -97,13 +97,20 @@ if [ "${SEED_RUN}" -eq 1 ]; then
 fi
 
 node "${MENTION_SCAN}" --owner "${AUTHOR}" --trigger "${TRIGGER}" --bot "${BOT_LOGIN}" \
-  --state "${MENTION_STATE}" --allow-file "${ALLOW_FILE}" 2>>"${LOG}" | while IFS="$(printf '\t')" read -r url comment_id; do
+  --state "${MENTION_STATE}" --allow-file "${ALLOW_FILE}" 2>>"${LOG}" | while IFS="$(printf '\t')" read -r url comment_id request_b64; do
   [ -n "${url}" ] || continue
   log "mention on ${url} (comment ${comment_id}) — reviewing with --force"
   # A mention is an explicit ask, so --force overrides the one-review-per-head rule;
   # the fresh pass also ignores cached stage results.
+  # The request stays base64 all the way into node: it is text a person wrote on a pull
+  # request, and it must never reach a shell in a form the shell could interpret.
+  REQUEST_ARGS=()
+  if [ -n "${request_b64}" ]; then
+    REQUEST_ARGS=(--request-b64 "${request_b64}")
+    log "  with request from the mention"
+  fi
   # shellcheck disable=SC2086
-  out="$(node "${REVIEW_PR}" "${url}" ${DRY_RUN} --force --timeout 20m 2>&1)"
+  out="$(node "${REVIEW_PR}" "${url}" ${DRY_RUN} --force --timeout 20m ${REQUEST_ARGS[@]+"${REQUEST_ARGS[@]}"} 2>&1)"
   code=$?
   case "${code}" in
     0) record_success_all "${comment_id}"; log "posted (on demand) ${url}" ;;
