@@ -464,6 +464,9 @@ async function main() {
       if (debatedBlocking.length) parts.push(`${debatedBlocking.length} agreed`);
       if (specialistBlocking.length) parts.push(`${specialistBlocking.length} specialist`);
       vBody += `${blockerCount} blocking finding(s) (${parts.join(', ')}) drive **${verdictEvent}**.`;
+      if (incomplete.length > 0) {
+        vBody += ` Specialist passes that did not complete: **${incomplete.join(', ')}**. Their coverage is incomplete.`;
+      }
     } else if (incomplete.length > 0) {
       vBody += `No blocking findings, but **${incomplete.join(', ')}** did not complete. `
         + `That axis was not examined, so this run does not approve — **${verdictEvent}**.`;
