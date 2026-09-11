@@ -61,7 +61,34 @@ assert.match(scanner, /await paginate\(/,
   'the scanner must paginate rather than reading one page');
 assert.doesNotMatch(scanner, /per_page=100`\);/,
   'no call site may keep the old single-page read');
-assert.match(scanner, /commentIds\.join\(','\)/,
+assert.match(scanner, /entry\.ids\.join\(','\)/,
   'every trigger id on a pull request must be emitted, not just the last');
+
+// --- the mention request must actually reach the prompts -------------------------
+assert.match(scanner, /extractRequest\(comment\.body, trigger\)/,
+  'the scanner must extract the request from the original comment body, not the lowercased copy');
+assert.match(scanner, /Buffer\.from\(entry\.request, 'utf8'\)\.toString\('base64'\)/,
+  'the request must leave the scanner base64-encoded');
+assert.match(watcher, /--request-b64/,
+  'the watcher must forward the request to the reviewer');
+assert.match(watcher, /read -r url comment_id request_b64/,
+  'the watcher must read the request field');
+assert.doesNotMatch(watcher, /base64\s+(--decode|-d)/,
+  'the watcher must never decode the request in a shell');
+assert.match(reviewPr, /REQUEST: requestBlock\(/,
+  'the decoded request must be substituted into the prompts');
+assert.match(reviewPr, /--request-b64/,
+  'review-pr.mjs must accept the request flag');
+for (const name of ['review-main.md', 'review-debate.md', 'review-rebuttal.md']) {
+  assert.ok(readSkill(`assets/prompts/${name}`).includes('{{REQUEST}}'),
+    `${name} must carry the {{REQUEST}} placeholder`);
+}
+
+// Substitution must stay single-pass. A key-by-key loop lets an untrusted value name a
+// later placeholder and have it expanded.
+assert.doesNotMatch(reviewPr, /body = body\.split\(`\{\{\$\{key\}\}\}`\)/,
+  'prompt substitution must not loop key by key over the rewritten body');
+assert.match(reviewPr, /body\.replace\(\/\\\{\\\{\(\\w\+\)\\\}\\\}\/g/,
+  'prompt substitution must be a single regex pass');
 
 console.log('wiring.test.mjs: all assertions passed');

@@ -10,6 +10,8 @@ matching `debate-review.final.v1` and nothing after it.
 - Position B, verdicts on each `F*` plus any additional findings (`D*`):
 {{DEBATE_JSON}}
 
+{{REQUEST}}
+
 ## Rules
 - Re-read the code for every `refute` and `downgrade` before deciding.
   - If your challenge was wrong, say so with `agreed`: the finding stands as first stated.

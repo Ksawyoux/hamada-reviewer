@@ -159,6 +159,23 @@ Comment on any open pull request in your account:
 @hamada-reviewer
 ```
 
+You can say what you want looked at:
+
+```
+@hamada-reviewer the token refresh path is the risky part here
+```
+
+The text after the trigger reaches all three reviewer stages as a stated focus. It is a
+priority hint: it asks the reviewer to look there first and to address it in the review.
+It is not a control channel — it cannot change the bar a finding must clear, the severity
+rules, or the output contract, and every axis is still reviewed. The request is flattened
+to one line, stripped of backticks and invisible characters, capped at 1000 characters, and
+quoted, and only allowlisted accounts can trigger a review at all.
+
+Worth being honest about the limit: the request is text going into a language model, so
+its containment is structural rather than absolute. The framing around it is what keeps it
+a hint. Do not treat the allowlist as optional.
+
 Within five minutes the review appears. To review a pull request by hand, bypassing the
 watcher entirely:
 

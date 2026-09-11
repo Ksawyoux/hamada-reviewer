@@ -123,8 +123,19 @@ from the debated findings.
    together, or the run fails closed.
 2. **Mind the placeholders.** `review-pr.mjs` substitutes `{{BASE}}`, `{{HEAD}}`,
    `{{PR_TITLE}}`, `{{PR_BODY}}`, `{{SPEC}}`, `{{STANDARDS}}`, `{{FINDINGS_JSON}}`,
-   `{{DEBATE_JSON}}`, and the `{{SCHEMA_*}}` sections. An unsubstituted token reaches the
+   `{{DEBATE_JSON}}`, `{{REQUEST}}`, and the `{{SCHEMA_*}}` sections. An unsubstituted token reaches the
    model as literal text.
+
+   `{{REQUEST}}` is untrusted text from a pull request comment. Before substitution it is
+   flattened to a single line, stripped of backticks and invisible or direction-changing
+   characters, capped, and rendered as a one-line blockquote. The surrounding framing is
+   what makes it a focus hint rather than an instruction channel.
+
+   Substitution is deliberately a **single pass**. Replacing key by key over the rewritten
+   body meant a value inserted for an early key was rescanned by later ones, so untrusted
+   text could name another placeholder — `{{SPEC}}`, whose content is an issue body the
+   same account may have written — and have it expanded inside the quote, escaping it. If
+   you change `renderPrompt`, keep it one pass.
 3. **`schema.md` is read by heading order.** `schemaSection(n)` pulls sections 1, 2 and 3
    by their `##` headings. Do not reorder them or add a `##` heading above section 3.
 4. **Test on a real pull request with `--dry-run`** before letting a change post. Prompt
