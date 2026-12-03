@@ -10,8 +10,8 @@
  *          --bot hamada-reviewer[bot] --state <file> [--since <iso>]
  */
 import fs from 'node:fs';
-
-const isMain = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
+import { fileURLToPath } from 'node:url';
+const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 const API = 'https://api.github.com';
 const PER_PAGE = 100;
 const args = process.argv.slice(2);
