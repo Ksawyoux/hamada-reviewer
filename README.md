@@ -22,6 +22,19 @@ four-stage pipeline:
 | **Final say** | The second model decides, resuming its own debate session so it rules with full context rather than from a summary. Findings it withdraws are never posted. This stage is skipped entirely when the debate contested nothing. |
 | **Specialists** | Focused passes run in parallel: `logic` and `quality` always, `security` when the diff touches auth, tokens, crypto, migrations or database code, and `codebase_fit` when the diff exceeds 500 lines. |
 
+### What the verdict means
+
+The specialist review carries a GitHub verdict, computed from every source of evidence:
+
+| Verdict | When |
+| --- | --- |
+| `REQUEST_CHANGES` | Any blocking finding survived — an agreed blocking finding from the debate, or a `critical`/`high`/`medium` specialist finding. |
+| `COMMENT` | No blocking finding, but a specialist failed to complete. An unexamined axis is not a clean one, so the run posts `COMMENT`. |
+| `APPROVE` | No blocking findings and every selected specialist completed. |
+
+A finding that duplicates a position already raised by the debate is suppressed as a
+comment but still counts toward the verdict.
+
 The result is posted as inline comments anchored to the exact lines, plus one summary
 review body per head SHA containing the walkthrough, a change table grouped by subsystem,
 an estimated review effort, and a merge-risk verdict.
@@ -74,6 +87,18 @@ chmod 600 ~/.claude/state/pr-debate-watcher/app.json
 
 Fill in your App id and the path to the private key. This file is intentionally
 gitignored; the key it points at must never enter version control.
+
+### Authorize who can trigger reviews
+
+Every review spends model budget, so triggers are allowlisted. The repository owner is
+always authorized. To let collaborators trigger reviews:
+
+```bash
+cp config/allowed-triggers.example ~/.claude/state/pr-debate-watcher/allowed-triggers
+```
+
+Add one GitHub login per line. A mention from anyone else is recorded and ignored, and the
+reason is written to the log.
 
 ### 3. Configure the reviewer lanes
 
@@ -205,8 +230,10 @@ you. Installation tokens are minted per run, cached under
 
 Both reviewer lanes run read-only. The implementers can read the checked-out diff and
 nothing else; they cannot edit files, run arbitrary commands against your repositories, or
-push. The bot posts reviews and comments, and does nothing else to a pull request — it
-does not merge, close, label, or approve.
+push. The bot posts reviews and comments. It never merges, closes, or labels a pull request. It
+does post a GitHub `APPROVE` or `REQUEST_CHANGES` verdict on its specialist review, so
+treat it as a signal rather than a merge gate: `APPROVE` means no blocking finding survived
+the debate and every selected specialist completed, and nothing more.
 
 Reviews are mention-triggered by design. The watcher never scans for work on its own, so a
 misconfigured run is quiet rather than noisy, and a model that starts producing bad output
@@ -230,9 +257,22 @@ Runtime state lives in `~/.claude/state/pr-debate-watcher/`:
 
 **Known failure modes:**
 
-- `pr-mention-scan: fetch failed` in the log means the run could not reach the GitHub API.
-  It is a network or reachability problem, not an authentication one; an expired
-  installation token produces a different, explicit error.
+- `network unavailable, could not mint a token after 3 attempts` means the machine could
+  not reach GitHub — usually asleep or offline. The token mint retries with backoff, the
+  pending trigger is preserved, and the next cycle picks it up. Credentials are not
+  involved; an authentication failure logs `ERROR could not mint an installation token`
+  with the underlying message instead.
+- A review that fails is retried on the next cycle, up to 3 attempts, after which the
+  watcher logs `GIVING UP` and marks the trigger handled so it cannot loop forever. Each
+  trigger comment carries its own attempt budget, so a mention that arrives while an older
+  one is failing still gets a full set of retries.
+- `hit the N-page cap reading ...` means a search or comment stream had more pages than the
+  scanner reads. Triggers beyond the cap were not seen. It should not happen in normal use;
+  if it does, the pull request or the account has more history than the cap allows.
+- A resumed run discards any cached specialist result written before this version, because
+  those records cannot say whether an axis was skipped. The specialist pass re-runs. This
+  costs one extra pass and is deliberate: the alternative is approving a pull request whose
+  security specialist never completed.
 - A run that dies with `ENOSPC` has hit a full disk. The watcher writes its log on every
   invocation, so a full disk silences it entirely.
 

@@ -14,7 +14,9 @@ Two models argue before anything is posted. A main reviewer finds issues and des
 and holds the final say: when it contests or adds anything, it decides every finding's fate in a
 resumed session with warm repository context — a cheap delta turn. A script-orchestrated specialist
 pass (security, logic, quality, and codebase-fit on large diffs) then runs in parallel and posts a
-second review with a real APPROVE or REQUEST_CHANGES verdict. One review with inline comments lands
+second review with a verdict based on agreed debated findings and specialist findings together:
+REQUEST_CHANGES for blockers, COMMENT for an incomplete specialist pass, or APPROVE only when no
+blockers remain and every selected specialist completed. One review with inline comments lands
 on the PR or MR, posted from the user's own `gh` or `glab` account. Completed stages are cached per
 head sha, so re-running after a crash resumes instead of paying for the same review twice.
 

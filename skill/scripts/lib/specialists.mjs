@@ -136,21 +136,44 @@ export function validateSpecialist(text, name, minConfidence = 0.5) {
   return { specialty: name, findings: kept };
 }
 
-/** Drop findings that sit on a line an earlier reviewer already flagged, and duplicates
- *  within the specialist set itself. */
+/**
+ * Split specialist findings into the ones worth posting and the ones a debated finding
+ * already covers. Suppressed findings are returned rather than dropped: they are still
+ * evidence for the verdict, and the duplicate of a debated blocker is exactly the finding
+ * most likely to corroborate a real defect.
+ */
 export function dedupeSpecialists(specialistFindings, takenPositions) {
   const seen = new Set(takenPositions.map(p => `${p.file}:${p.line}`));
   const kept = [];
+  const suppressed = [];
   for (const f of specialistFindings) {
     const key = `${f.file}:${f.line}`;
-    if (seen.has(key)) continue;
+    if (seen.has(key)) { suppressed.push(f); continue; }
     seen.add(key);
     kept.push(f);
   }
-  return kept;
+  return { kept, suppressed };
 }
 
-export function specialistVerdict(findings) {
-  const blocking = findings.filter(f => BLOCKING.has(f.severity));
-  return { event: blocking.length > 0 ? 'REQUEST_CHANGES' : 'APPROVE', blocking };
+/**
+ * The posted verdict, from every source of evidence at once.
+ *
+ * Two severity vocabularies meet here. Debated findings carry blocking|non-blocking and
+ * only count once the final-say pass has marked them agreed; specialist findings carry
+ * critical|high|medium|low. Reading only the specialist half is what let an agreed
+ * blocking finding ship with an APPROVE.
+ *
+ * A failed specialist is not a clean specialist: an unexamined axis downgrades the run to
+ * COMMENT rather than letting it approve.
+ */
+export function reviewVerdict({ debated = [], specialists = [], failedSpecialists = [] }) {
+  const debatedBlocking = debated.filter(f => f.status === 'agreed' && f.severity === 'blocking');
+  const specialistBlocking = specialists.filter(f => BLOCKING.has(f.severity));
+  const incomplete = [...failedSpecialists];
+
+  let event = 'APPROVE';
+  if (debatedBlocking.length > 0 || specialistBlocking.length > 0) event = 'REQUEST_CHANGES';
+  else if (incomplete.length > 0) event = 'COMMENT';
+
+  return { event, debatedBlocking, specialistBlocking, incomplete };
 }
